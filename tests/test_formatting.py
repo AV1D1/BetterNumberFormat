@@ -278,6 +278,9 @@ class NumberFormattingTests(unittest.TestCase):
                 self.assertFalse(mod.DEBUG_FILE.exists())
 
                 mod.debug_logging.value = "On"
+                mod._debug_hud("pause menu opened")
+                self.assertTrue(any("HUD pause menu opened" in item for item in mod._DEBUG_CACHE))
+                mod._DEBUG_CACHE.clear()
                 mod._debug_reformat("test.no-op", "same", "same")
                 self.assertEqual(len(mod._DEBUG_CACHE), 0)
                 mod._reformat_number_in_string(
@@ -557,6 +560,10 @@ class HudPoolSeparatorTests(unittest.TestCase):
         mod.thousand_separator.value = "None"
         self.assertEqual(mod._format_hud_pool_text("92 855"), "92855")
 
+    def test_health_text_formatter_still_groups_plain_integers(self):
+        self.assertEqual(mod._format_hud_pool_text("88829"), "88,829")
+        self.assertIsNone(mod._format_hud_pool_text("88,829"))
+
     def test_k_and_m_options_do_not_abbreviate_health_or_shield(self):
         options = (
             mod.k_suffix,
@@ -577,6 +584,105 @@ class HudPoolSeparatorTests(unittest.TestCase):
         finally:
             for option, value in zip(options, previous):
                 option.value = value
+
+    def test_vehicle_exit_resets_hud_cached_values_when_unblocked(self):
+        class FakeMovie:
+            def __init__(self):
+                self.init_calls = 0
+
+            def InitCachedValues(self):
+                self.init_calls += 1
+
+        movie = FakeMovie()
+        orig_driving = mod._driving
+        orig_resync = mod._health_needs_resync
+        orig_settle = mod._settle_frames
+        orig_player_is_driving = mod._player_is_driving
+        orig_hud_is_blocked = mod._hud_is_blocked
+        orig_hud_movie = mod._hud_movie
+        orig_maintain = mod._maintain_hud_numbers
+        orig_refresh = mod._refresh_idle_hud_pools
+        try:
+            mod._driving = True
+            mod._health_needs_resync = False
+            mod._settle_frames = 0
+            mod._player_is_driving = lambda: False
+            mod._hud_movie = lambda: movie
+            mod._maintain_hud_numbers = lambda: None
+            mod._refresh_idle_hud_pools = lambda: None
+
+            # While paused, InitCachedValues must not be called
+            mod._hud_is_blocked = lambda _vp: True
+            mod._on_post_render_hud_numbers(None, None, None, None)
+            self.assertTrue(mod._health_needs_resync)
+            self.assertEqual(movie.init_calls, 0)
+
+            # Once unblocked, InitCachedValues is called once and settle frames are scheduled
+            mod._hud_is_blocked = lambda _vp: False
+            mod._on_post_render_hud_numbers(None, None, None, None)
+            self.assertFalse(mod._health_needs_resync)
+            self.assertEqual(movie.init_calls, 1)
+            self.assertGreaterEqual(mod._settle_frames, 2)
+        finally:
+            mod._driving = orig_driving
+            mod._health_needs_resync = orig_resync
+            mod._settle_frames = orig_settle
+            mod._player_is_driving = orig_player_is_driving
+            mod._hud_is_blocked = orig_hud_is_blocked
+            mod._hud_movie = orig_hud_movie
+            mod._maintain_hud_numbers = orig_maintain
+            mod._refresh_idle_hud_pools = orig_refresh
+
+    def test_repeated_raw_health_for_same_integer_triggers_cached_reset(self):
+        class FakeField:
+            def __init__(self, text):
+                self.text = text
+
+            def GetText(self):
+                return self.text
+
+            def SetText(self, value):
+                self.text = value
+
+        class FakeMovie:
+            def __init__(self, field):
+                self.field = field
+                self.init_calls = 0
+
+            def InitCachedValues(self):
+                self.init_calls += 1
+
+        field = FakeField("88829")
+        movie = FakeMovie(field)
+        orig_hud_field = mod._hud_field
+        orig_applied = dict(mod._hud_applied)
+        orig_stuck = mod._health_stuck_count
+        orig_settle = mod._settle_frames
+        try:
+            mod._hud_applied.clear()
+            mod._health_stuck_count = 0
+            mod._settle_frames = 0
+            mod._hud_field = lambda _m, _k: field
+
+            self.assertTrue(mod._restore_health_if_raw(movie))
+            self.assertEqual(field.text, "88,829")
+            self.assertEqual(movie.init_calls, 0)
+
+            # Game overwrites back to same raw integer twice
+            field.text = "88829"
+            self.assertTrue(mod._restore_health_if_raw(movie))
+            self.assertEqual(movie.init_calls, 0)
+
+            field.text = "88829"
+            self.assertFalse(mod._restore_health_if_raw(movie))
+            self.assertEqual(movie.init_calls, 1)
+            self.assertGreaterEqual(mod._settle_frames, 2)
+        finally:
+            mod._hud_field = orig_hud_field
+            mod._hud_applied.clear()
+            mod._hud_applied.update(orig_applied)
+            mod._health_stuck_count = orig_stuck
+            mod._settle_frames = orig_settle
 
 
 if __name__ == "__main__":

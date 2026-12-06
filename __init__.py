@@ -192,9 +192,11 @@ debug_logging = SpinnerOption(
     ["Off", "On"],
     wrap_enabled=False,
     description=(
-        "Trace card formatting and quick-look updates to the console and "
-        "sdk_mods/BetterNumberFormat_debug.log. Use nv_debug_dump to print "
-        "the recent in-memory trace; file writes are buffered for performance."
+        "Trace card formatting, quick-look updates, and HUD separator events "
+        "to the console and sdk_mods/BetterNumberFormat_debug.log. "
+        "HUD lines cover health, shield, the equipped card, inventory, "
+        "the pause menu, and weapon-switch redraws. "
+        "Use nv_debug_dump to print the recent in-memory trace."
     ),
 )
 
@@ -357,10 +359,17 @@ _HUD_POOL_FIELDS = {
 _HUD_SEPARATOR_CHARS = frozenset(",.' ")
 _hud_applied: dict[str, tuple[int, str]] = {}
 _hud_error_logged = False
-_equip_pending = False
-_equip_not_before = 0.0
-_pause_cooldown = 0
-_EQUIP_GAP = 0.35
+_settle_frames = 0
+_hud_force_until = 0.0
+_hud_check_at = 0.0
+_health_log_raw = ""
+_health_log_at = 0.0
+_driving = False
+_health_needs_resync = False
+_health_stuck_count = 0
+_debug_hud_block: str | None = None
+_HUD_CHECK_GAP = 0.25
+_HUD_REDRAW_HOLD = 0.6
 
 
 def _format_hud_pool_text(text: str) -> str | None:
@@ -425,8 +434,25 @@ def _game_is_paused(viewport: UObject | None) -> bool:
         return False
 
 
+def _remember_hud_pool(kind: str, text: str) -> None:
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if not digits:
+        return
+    sep = THOUSAND_MAP.get(thousand_separator.value, ",")
+    _hud_applied[kind] = (int(digits), sep)
+
+
+def _write_hud_pool(movie: UObject, kind: str, formatted: str) -> None:
+    field = _hud_field(movie, kind)
+    if field is None:
+        return
+    field.SetText(formatted)
+    _remember_hud_pool(kind, formatted)
+    _debug_hud(f"{kind} set to {formatted!r}")
+
+
 def _refresh_idle_hud_pools() -> None:
-    """Group health and shield once per value. No Scaleform reads while they hold still."""
+    """Group the shield once per value. Health follows the text on screen."""
     pools = _read_player_pools()
     if pools is None:
         return
@@ -434,7 +460,7 @@ def _refresh_idle_hud_pools() -> None:
     pending = [
         (kind, value)
         for kind, value in pools.items()
-        if _hud_applied.get(kind) != (value, sep)
+        if kind != "health" and _hud_applied.get(kind) != (value, sep)
     ]
     if not pending:
         return
@@ -442,11 +468,143 @@ def _refresh_idle_hud_pools() -> None:
     if movie is None:
         return
     for kind, value in pending:
-        field = _hud_field(movie, kind)
-        if field is None:
+        _write_hud_pool(movie, kind, _add_thousands_separator(str(value), sep))
+
+
+def _debug_health_regroup(raw: str, formatted: str, source: str = "read") -> None:
+    """Log a repeated health rewrite at most once a second."""
+    global _health_log_raw, _health_log_at
+    now = time.perf_counter()
+    key = f"{source}:{raw}"
+    if key == _health_log_raw and now - _health_log_at < 1.0:
+        return
+    _health_log_raw = key
+    _health_log_at = now
+    _debug_hud(f"health {source} {raw!r} -> {formatted!r}")
+
+
+def _player_is_driving() -> bool:
+    from mods_base import get_pc
+
+    pc = get_pc()
+    if pc is None:
+        return False
+    for pawn in (getattr(pc, "Pawn", None), getattr(pc, "MyWillowPawn", None)):
+        if pawn is None:
             continue
-        field.SetText(_add_thousands_separator(str(value), sep))
-        _hud_applied[kind] = (value, sep)
+        if getattr(pawn, "DrivenVehicle", None) is not None:
+            return True
+        cls = getattr(getattr(pawn, "Class", None), "Name", "")
+        if "Vehicle" in str(cls):
+            return True
+    return False
+
+
+def _watch_vehicle_exit() -> None:
+    """Leaving a vehicle leaves the health bar's float32 interp target slightly off,
+    causing UpdateHealth to rewrite the plain number every frame until cached values reset.
+    """
+    global _driving, _health_needs_resync
+    driving = _player_is_driving()
+    if _driving and not driving:
+        _health_needs_resync = True
+        _debug_hud("left vehicle")
+    _driving = driving
+
+
+def _restore_health_if_raw(movie: UObject, source: str = "read") -> bool:
+    """Group the health readout after the game has written it."""
+    global _health_stuck_count
+    field = _hud_field(movie, "health")
+    if field is None:
+        return False
+    text = field.GetText()
+    if not isinstance(text, str):
+        return False
+    formatted = _format_hud_pool_text(text)
+    if formatted is None:
+        _health_stuck_count = 0
+        _remember_hud_pool("health", text)
+        return False
+    sep = THOUSAND_MAP.get(thousand_separator.value, ",")
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if digits and _hud_applied.get("health") == (int(digits), sep):
+        _health_stuck_count += 1
+        if _health_stuck_count >= 2 and hasattr(movie, "InitCachedValues"):
+            _health_stuck_count = 0
+            movie.InitCachedValues()
+            _schedule_settled_restore(2)
+            _debug_hud("reset HUD cached values after repeated raw health")
+            return False
+    else:
+        _health_stuck_count = 0
+    field.SetText(formatted)
+    _remember_hud_pool("health", formatted)
+    _debug_health_regroup(text, formatted, source)
+    return True
+
+
+def _restore_visible_hud_pools(movie: UObject) -> None:
+    """Put separators back after a redraw replaced them with raw integers."""
+    _restore_health_if_raw(movie)
+    field = _hud_field(movie, "shield")
+    if field is None:
+        return
+    text = field.GetText()
+    if not isinstance(text, str):
+        return
+    formatted = _format_hud_pool_text(text)
+    if formatted is None:
+        _remember_hud_pool("shield", text)
+        return
+    field.SetText(formatted)
+    _remember_hud_pool("shield", formatted)
+    _debug_hud(f"shield {text!r} -> {formatted!r}")
+
+
+def _hud_is_blocked(viewport: UObject | None) -> bool:
+    """Pause and inventory both rebuild the HUD. Leave it alone until they close."""
+    if _game_is_paused(viewport):
+        return True
+    try:
+        from mods_base import get_pc
+
+        pc = get_pc()
+        return bool(pc is not None and getattr(pc, "bStatusMenuOpen", False))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _schedule_settled_restore(frames: int = 6) -> None:
+    """Write separators again only after this HUD rebuild has finished."""
+    global _settle_frames, _hud_force_until
+    _hud_force_until = 0.0
+    _settle_frames = max(_settle_frames, frames)
+
+
+def _maintain_hud_numbers() -> None:
+    """Re-read the visible health and shield a few times a second and group plain ones."""
+    global _hud_check_at
+    now = time.perf_counter()
+    if now < _hud_check_at:
+        return
+    _hud_check_at = now + _HUD_CHECK_GAP
+    movie = _hud_movie()
+    if movie is None:
+        return
+    _restore_visible_hud_pools(movie)
+
+
+def _note_hud_redraw() -> None:
+    """Health and shield were redrawn. Group those counters again for a short while."""
+    global _hud_force_until
+    if _settle_frames:
+        return
+    fresh = time.perf_counter() >= _hud_force_until
+    _hud_applied.clear()
+    _hud_force_until = time.perf_counter() + _HUD_REDRAW_HOLD
+    if fresh:
+        _debug_hud("world drop redraw")
 
 
 def _restore_hud_pool_text() -> None:
@@ -589,6 +747,14 @@ def _debug_log(message: str) -> None:
 def _debug_reformat(context: str, original: str, formatted: str) -> None:
     if debug_logging.value == "On" and original != formatted:
         _debug_log(f"{context}: {original!r} -> {formatted!r}")
+
+
+def _debug_hud(message: str) -> None:
+    """HUD separator events. Off leaves the log untouched."""
+    if debug_logging.value != "On":
+        return
+    _debug_log(f"HUD {message}")
+    _flush_debug_file()
 
 
 def _rewrite_stat_text(
@@ -872,24 +1038,6 @@ def _reformat_equipped_card(movie: UObject | None) -> None:
         logging.dev_warning(f"{_LOG} _reformat_equipped_card error: {exc!r}")
 
 
-def _schedule_equipped_reformat() -> None:
-    """Ask the next safe HUD pass to group the equipped-card numbers once."""
-    global _equip_pending
-    _equip_pending = True
-
-
-def _run_scheduled_equipped_reformat() -> None:
-    global _equip_pending, _equip_not_before
-    if not _equip_pending:
-        return
-    now = time.perf_counter()
-    if now < _equip_not_before:
-        return
-    _equip_pending = False
-    _equip_not_before = now + _EQUIP_GAP
-    _reformat_equipped_card(_hud_movie())
-
-
 @hook("WillowGame.WillowHUDGFxMovie:extEquippedCardOpened", Type.POST)
 def _on_ext_equipped_card_opened(
     obj: UObject,
@@ -898,7 +1046,8 @@ def _on_ext_equipped_card_opened(
     func: BoundFunction,
 ) -> None:
     """Reformat the bottom-right weapon popup when it opens (weapon switch / compare)."""
-    _schedule_equipped_reformat()
+    _debug_hud("weapon switch redraw")
+    _reformat_equipped_card(obj)
 
 
 @hook("WillowGame.WillowHUD:SetCanPickupItem", Type.POST)
@@ -909,7 +1058,9 @@ def _on_set_can_pickup_item(
     func: BoundFunction,
 ) -> None:
     """Reformat the bottom-right weapon popup when looking at ground loot."""
-    _schedule_equipped_reformat()
+    hud_movie = getattr(obj, "HUDMovie", None)
+    _reformat_equipped_card(hud_movie)
+    _note_hud_redraw()
 
 
 @hook("WillowGame.WillowHUDGFxMovie:SetEquippedCardUIStats", Type.PRE)
@@ -1548,21 +1699,41 @@ def _on_post_render_hud_numbers(
     ret: Any,
     func: BoundFunction,
 ) -> None:
-    """Group health, shield, and the equipped card outside menu and weapon rebuilds."""
-    global _hud_error_logged, _pause_cooldown, _equip_pending
+    """Group health and shield outside menu rebuilds. The weapon card has its own hooks."""
+    global _hud_error_logged, _settle_frames, _debug_hud_block, _health_needs_resync, _hud_check_at
     _drain_update_ui()
     try:
-        if _game_is_paused(obj):
-            _pause_cooldown = 4
+        _watch_vehicle_exit()
+        blocked = _hud_is_blocked(obj)
+        reason = "pause" if blocked and _game_is_paused(obj) else ("inventory" if blocked else None)
+        if reason != _debug_hud_block:
+            if reason is None:
+                _debug_hud(f"{_debug_hud_block} menu closed")
+            else:
+                _debug_hud(f"{reason} menu opened")
+            _debug_hud_block = reason
+        if blocked:
+            _schedule_settled_restore()
             return
-        if _pause_cooldown:
-            _pause_cooldown -= 1
-            if _pause_cooldown == 0:
+        if _health_needs_resync:
+            movie = _hud_movie()
+            if movie is not None:
+                _health_needs_resync = False
+                if hasattr(movie, "InitCachedValues"):
+                    movie.InitCachedValues()
+                _schedule_settled_restore(2)
+                _debug_hud("reset HUD cached values after vehicle exit")
+                return
+        if _settle_frames:
+            _settle_frames -= 1
+            if _settle_frames == 0:
                 _hud_applied.clear()
-                _equip_pending = True
+                _hud_check_at = 0.0
+                _debug_hud("HUD settled; grouping health and shield again")
             return
-        _refresh_idle_hud_pools()
-        _run_scheduled_equipped_reformat()
+        _maintain_hud_numbers()
+        if time.perf_counter() >= _hud_force_until:
+            _refresh_idle_hud_pools()
     except Exception as exc:  # noqa: BLE001
         if not _hud_error_logged:
             _hud_error_logged = True
