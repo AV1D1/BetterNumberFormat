@@ -195,7 +195,7 @@ debug_logging = SpinnerOption(
         "Trace card formatting, quick-look updates, and HUD separator events "
         "to the console and sdk_mods/BetterNumberFormat_debug.log. "
         "HUD lines cover health, shield, the equipped card, inventory, "
-        "the pause menu, and weapon-switch redraws. "
+        "the pause menu, weapon-switch redraws, and throttled pickup updates. "
         "Use nv_debug_dump to print the recent in-memory trace."
     ),
 )
@@ -366,10 +366,17 @@ _health_log_raw = ""
 _health_log_at = 0.0
 _driving = False
 _health_needs_resync = False
+_equipped_card_needs_resync = False
+_equipped_card_refresh_frames = 0
 _health_stuck_count = 0
 _debug_hud_block: str | None = None
+_pickup_trace_at = 0.0
+_pickup_trace_state: str | None = None
+_pickup_trace_calls = 0
 _HUD_CHECK_GAP = 0.25
 _HUD_REDRAW_HOLD = 0.6
+_PICKUP_TRACE_MIN_GAP = 0.25
+_PICKUP_TRACE_SUMMARY_GAP = 1.0
 
 
 def _format_hud_pool_text(text: str) -> str | None:
@@ -514,7 +521,7 @@ def _watch_vehicle_exit() -> None:
 
 def _restore_health_if_raw(movie: UObject, source: str = "read") -> bool:
     """Group the health readout after the game has written it."""
-    global _health_stuck_count
+    global _health_stuck_count, _equipped_card_needs_resync
     field = _hud_field(movie, "health")
     if field is None:
         return False
@@ -533,6 +540,7 @@ def _restore_health_if_raw(movie: UObject, source: str = "read") -> bool:
         if _health_stuck_count >= 2 and hasattr(movie, "InitCachedValues"):
             _health_stuck_count = 0
             movie.InitCachedValues()
+            _equipped_card_needs_resync = True
             _schedule_settled_restore(2)
             _debug_hud("reset HUD cached values after repeated raw health")
             return False
@@ -757,6 +765,47 @@ def _debug_hud(message: str) -> None:
     _flush_debug_file()
 
 
+def _trace_pickup_update(ret: Any) -> None:
+    """Trace pickup-card refreshes on state changes, with periodic call summaries."""
+    global _pickup_trace_at, _pickup_trace_state, _pickup_trace_calls
+    if debug_logging.value != "On":
+        _pickup_trace_at = 0.0
+        _pickup_trace_state = None
+        _pickup_trace_calls = 0
+        return
+
+    now = time.perf_counter()
+    _pickup_trace_calls += 1
+    if ret is None or isinstance(ret, (bool, int, float, str)):
+        state = f"{type(ret).__name__}:{ret!r}"
+    else:
+        state = type(ret).__name__
+
+    elapsed = now - _pickup_trace_at
+    state_changed = state != _pickup_trace_state
+    if _pickup_trace_at and elapsed < _PICKUP_TRACE_SUMMARY_GAP and (
+        not state_changed or elapsed < _PICKUP_TRACE_MIN_GAP
+    ):
+        return
+
+    hold_remaining = max(0.0, _hud_force_until - now)
+    _debug_hud(
+        f"SetCanPickupItem POST ret={state}; calls={_pickup_trace_calls}; "
+        f"settle_frames={_settle_frames}; redraw_hold={hold_remaining:.2f}s"
+    )
+    _pickup_trace_at = now
+    _pickup_trace_state = state
+    _pickup_trace_calls = 0
+
+
+def _schedule_equipped_card_refresh(reason: str, frames: int = 4) -> None:
+    global _equipped_card_refresh_frames
+    was_pending = _equipped_card_refresh_frames > 0
+    _equipped_card_refresh_frames = max(_equipped_card_refresh_frames, frames)
+    if not was_pending:
+        _debug_hud(f"queued equipped-card refresh after {reason}")
+
+
 def _rewrite_stat_text(
     entry: object,
     field: str,
@@ -966,6 +1015,8 @@ def _on_set_card_ui_stats(
 ) -> None | type[Block]:
     """Reformat numbers in every stat row of a weapon/item card."""
     try:
+        if obj is not None:
+            _schedule_equipped_card_refresh("item-card stats redraw")
         field = "TopStats"
         stats = getattr(args, field, None)
         if stats is None:
@@ -1061,6 +1112,8 @@ def _on_set_can_pickup_item(
     hud_movie = getattr(obj, "HUDMovie", None)
     _reformat_equipped_card(hud_movie)
     _note_hud_redraw()
+    _trace_pickup_update(ret)
+    _schedule_equipped_card_refresh("pickup eligibility update")
 
 
 @hook("WillowGame.WillowHUDGFxMovie:SetEquippedCardUIStats", Type.PRE)
@@ -1700,7 +1753,9 @@ def _on_post_render_hud_numbers(
     func: BoundFunction,
 ) -> None:
     """Group health and shield outside menu rebuilds. The weapon card has its own hooks."""
-    global _hud_error_logged, _settle_frames, _debug_hud_block, _health_needs_resync, _hud_check_at
+    global _hud_error_logged, _settle_frames, _debug_hud_block
+    global _health_needs_resync, _equipped_card_needs_resync, _hud_check_at
+    global _equipped_card_refresh_frames
     _drain_update_ui()
     try:
         _watch_vehicle_exit()
@@ -1721,15 +1776,26 @@ def _on_post_render_hud_numbers(
                 _health_needs_resync = False
                 if hasattr(movie, "InitCachedValues"):
                     movie.InitCachedValues()
+                    _equipped_card_needs_resync = True
                 _schedule_settled_restore(2)
                 _debug_hud("reset HUD cached values after vehicle exit")
                 return
+        if _equipped_card_refresh_frames:
+            movie = _hud_movie()
+            if movie is not None:
+                _reformat_equipped_card(movie)
+                _equipped_card_refresh_frames -= 1
         if _settle_frames:
             _settle_frames -= 1
             if _settle_frames == 0:
                 _hud_applied.clear()
                 _hud_check_at = 0.0
                 _debug_hud("HUD settled; grouping health and shield again")
+                if _equipped_card_needs_resync:
+                    movie = _hud_movie()
+                    if movie is not None:
+                        _reformat_equipped_card(movie)
+                        _equipped_card_needs_resync = False
             return
         _maintain_hud_numbers()
         if time.perf_counter() >= _hud_force_until:

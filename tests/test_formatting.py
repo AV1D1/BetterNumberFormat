@@ -231,6 +231,62 @@ class NumberFormattingTests(unittest.TestCase):
             '1.8 <font color="#86D8DC">M</font>',
         )
 
+    def test_item_card_redraw_refreshes_equipped_card_after_render(self):
+        class FakeMovie:
+            pass
+
+        movie = FakeMovie()
+        reformatted_movies = []
+        args = types.SimpleNamespace(TopStats=["45168"])
+        previous = {
+            "refresh_frames": mod._equipped_card_refresh_frames,
+            "settle_frames": mod._settle_frames,
+            "driving": mod._driving,
+            "health_needs_resync": mod._health_needs_resync,
+            "card_needs_resync": mod._equipped_card_needs_resync,
+            "debug_hud_block": mod._debug_hud_block,
+            "player_is_driving": mod._player_is_driving,
+            "hud_is_blocked": mod._hud_is_blocked,
+            "hud_movie": mod._hud_movie,
+            "reformat_equipped_card": mod._reformat_equipped_card,
+            "maintain_hud_numbers": mod._maintain_hud_numbers,
+            "refresh_idle_hud_pools": mod._refresh_idle_hud_pools,
+        }
+        try:
+            mod._equipped_card_refresh_frames = 0
+            mod._settle_frames = 0
+            mod._driving = False
+            mod._health_needs_resync = False
+            mod._equipped_card_needs_resync = False
+            mod._debug_hud_block = None
+            mod._player_is_driving = lambda: False
+            mod._hud_is_blocked = lambda _viewport: False
+            mod._hud_movie = lambda: movie
+            mod._reformat_equipped_card = reformatted_movies.append
+            mod._maintain_hud_numbers = lambda: None
+            mod._refresh_idle_hud_pools = lambda: None
+
+            mod._on_set_card_ui_stats(movie, args, None, lambda _args: None)
+            self.assertGreater(mod._equipped_card_refresh_frames, 0)
+            self.assertEqual(reformatted_movies, [])
+
+            mod._on_post_render_hud_numbers(None, None, None, None)
+            self.assertEqual(reformatted_movies, [movie])
+            self.assertLess(mod._equipped_card_refresh_frames, 4)
+        finally:
+            mod._equipped_card_refresh_frames = previous["refresh_frames"]
+            mod._settle_frames = previous["settle_frames"]
+            mod._driving = previous["driving"]
+            mod._health_needs_resync = previous["health_needs_resync"]
+            mod._equipped_card_needs_resync = previous["card_needs_resync"]
+            mod._debug_hud_block = previous["debug_hud_block"]
+            mod._player_is_driving = previous["player_is_driving"]
+            mod._hud_is_blocked = previous["hud_is_blocked"]
+            mod._hud_movie = previous["hud_movie"]
+            mod._reformat_equipped_card = previous["reformat_equipped_card"]
+            mod._maintain_hud_numbers = previous["maintain_hud_numbers"]
+            mod._refresh_idle_hud_pools = previous["refresh_idle_hud_pools"]
+
     def test_quick_look_card_formats_without_total_or_markup(self):
         args = types.SimpleNamespace(
             UIStats=["898704x2=1,797,408", "1234567"]
@@ -267,11 +323,21 @@ class NumberFormattingTests(unittest.TestCase):
     def test_debug_logging_cache_dump_and_clear(self):
         previous = mod.debug_logging.value
         previous_file = mod.DEBUG_FILE
+        previous_pickup_trace = (
+            mod._pickup_trace_at,
+            mod._pickup_trace_state,
+            mod._pickup_trace_calls,
+        )
+        previous_reformat_equipped_card = mod._reformat_equipped_card
+        previous_note_hud_redraw = mod._note_hud_redraw
         try:
             with tempfile.TemporaryDirectory() as temp_dir:
                 mod.DEBUG_FILE = Path(temp_dir) / "BetterNumberFormat_debug.log"
                 mod._DEBUG_CACHE.clear()
                 mod.logging.messages.clear()
+                mod._pickup_trace_at = 0.0
+                mod._pickup_trace_state = None
+                mod._pickup_trace_calls = 0
                 mod.debug_logging.value = "Off"
                 mod._reformat_number_in_string("1.2<font color='#86D8DC'>M</font>")
                 self.assertEqual(len(mod._DEBUG_CACHE), 0)
@@ -283,6 +349,20 @@ class NumberFormattingTests(unittest.TestCase):
                 mod._DEBUG_CACHE.clear()
                 mod._debug_reformat("test.no-op", "same", "same")
                 self.assertEqual(len(mod._DEBUG_CACHE), 0)
+                mod._reformat_equipped_card = lambda _movie: None
+                mod._note_hud_redraw = lambda: None
+                mod._on_set_can_pickup_item(
+                    types.SimpleNamespace(HUDMovie=None), None, True, None
+                )
+                self.assertTrue(
+                    any("SetCanPickupItem POST ret=bool:True" in item for item in mod._DEBUG_CACHE)
+                )
+                pickup_trace_size = len(mod._DEBUG_CACHE)
+                mod._on_set_can_pickup_item(
+                    types.SimpleNamespace(HUDMovie=None), None, True, None
+                )
+                self.assertEqual(len(mod._DEBUG_CACHE), pickup_trace_size)
+                mod._DEBUG_CACHE.clear()
                 mod._reformat_number_in_string(
                     '1.2<font color="#86D8DC">M</font>',
                     context="test.quick-look",
@@ -312,6 +392,13 @@ class NumberFormattingTests(unittest.TestCase):
             mod._close_debug_file()
             mod.DEBUG_FILE = previous_file
             mod.debug_logging.value = previous
+            (
+                mod._pickup_trace_at,
+                mod._pickup_trace_state,
+                mod._pickup_trace_calls,
+            ) = previous_pickup_trace
+            mod._reformat_equipped_card = previous_reformat_equipped_card
+            mod._note_hud_redraw = previous_note_hud_redraw
 
     def test_debug_logging_is_last_mod_menu_option(self):
         self.assertIs(mod.mod.options[-2], mod.debug_logging)
@@ -596,20 +683,25 @@ class HudPoolSeparatorTests(unittest.TestCase):
         movie = FakeMovie()
         orig_driving = mod._driving
         orig_resync = mod._health_needs_resync
+        orig_card_resync = mod._equipped_card_needs_resync
         orig_settle = mod._settle_frames
         orig_player_is_driving = mod._player_is_driving
         orig_hud_is_blocked = mod._hud_is_blocked
         orig_hud_movie = mod._hud_movie
         orig_maintain = mod._maintain_hud_numbers
         orig_refresh = mod._refresh_idle_hud_pools
+        orig_reformat_equipped_card = mod._reformat_equipped_card
+        reformatted_movies = []
         try:
             mod._driving = True
             mod._health_needs_resync = False
+            mod._equipped_card_needs_resync = False
             mod._settle_frames = 0
             mod._player_is_driving = lambda: False
             mod._hud_movie = lambda: movie
             mod._maintain_hud_numbers = lambda: None
             mod._refresh_idle_hud_pools = lambda: None
+            mod._reformat_equipped_card = reformatted_movies.append
 
             # While paused, InitCachedValues must not be called
             mod._hud_is_blocked = lambda _vp: True
@@ -623,15 +715,23 @@ class HudPoolSeparatorTests(unittest.TestCase):
             self.assertFalse(mod._health_needs_resync)
             self.assertEqual(movie.init_calls, 1)
             self.assertGreaterEqual(mod._settle_frames, 2)
+            self.assertTrue(mod._equipped_card_needs_resync)
+
+            for _ in range(mod._settle_frames):
+                mod._on_post_render_hud_numbers(None, None, None, None)
+            self.assertEqual(reformatted_movies, [movie])
+            self.assertFalse(mod._equipped_card_needs_resync)
         finally:
             mod._driving = orig_driving
             mod._health_needs_resync = orig_resync
+            mod._equipped_card_needs_resync = orig_card_resync
             mod._settle_frames = orig_settle
             mod._player_is_driving = orig_player_is_driving
             mod._hud_is_blocked = orig_hud_is_blocked
             mod._hud_movie = orig_hud_movie
             mod._maintain_hud_numbers = orig_maintain
             mod._refresh_idle_hud_pools = orig_refresh
+            mod._reformat_equipped_card = orig_reformat_equipped_card
 
     def test_repeated_raw_health_for_same_integer_triggers_cached_reset(self):
         class FakeField:
