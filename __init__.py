@@ -19,6 +19,7 @@ import json
 import os
 import re
 import threading
+import time
 from pathlib import Path
 from collections import deque
 from collections.abc import Callable
@@ -354,9 +355,12 @@ _HUD_POOL_FIELDS = {
     "shield": "p1.shield.shield_disp",
 }
 _HUD_SEPARATOR_CHARS = frozenset(",.' ")
-_hud_field_cache: dict[str, Any] = {}
-_hud_field_movie_id: int | None = None
+_hud_applied: dict[str, tuple[int, str]] = {}
 _hud_error_logged = False
+_equip_pending = False
+_equip_not_before = 0.0
+_pause_cooldown = 0
+_EQUIP_GAP = 0.35
 
 
 def _format_hud_pool_text(text: str) -> str | None:
@@ -388,40 +392,66 @@ def _hud_movie() -> UObject | None:
 
 
 def _hud_field(movie: UObject, kind: str) -> Any | None:
-    """Resolve one cached health or shield text field."""
-    global _hud_field_movie_id
-    movie_id = id(movie)
-    if _hud_field_movie_id != movie_id:
-        _hud_field_cache.clear()
-        _hud_field_movie_id = movie_id
-    field = _hud_field_cache.get(kind)
-    if field is not None:
-        return field
+    """Look up one text field. Do not keep the object; the movie replaces it."""
     gfx_cls = find_class("GFxUI.GFxObject")
-    field = movie.GetVariableObject(_HUD_POOL_FIELDS[kind], gfx_cls)
-    if field is not None:
-        _hud_field_cache[kind] = field
-    return field
+    return movie.GetVariableObject(_HUD_POOL_FIELDS[kind], gfx_cls)
+
+
+def _read_player_pools() -> dict[str, int] | None:
+    from mods_base import get_pc
+
+    pc = get_pc()
+    if pc is None:
+        return None
+    pawn = getattr(pc, "Pawn", None)
+    if pawn is None:
+        return None
+    return {
+        "health": int(pawn.GetHealth()),
+        "shield": int(pawn.GetShieldStrength()),
+    }
+
+
+def _game_is_paused(viewport: UObject | None) -> bool:
+    try:
+        if viewport is not None and getattr(viewport, "bShowPauseMenu", False):
+            return True
+        from mods_base import get_pc
+
+        pc = get_pc()
+        world = getattr(pc, "WorldInfo", None) if pc is not None else None
+        return getattr(world, "Pauser", None) is not None
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _refresh_idle_hud_pools() -> None:
-    """Group the counters currently on screen. No-op when they are already grouped."""
+    """Group health and shield once per value. No Scaleform reads while they hold still."""
+    pools = _read_player_pools()
+    if pools is None:
+        return
+    sep = THOUSAND_MAP.get(thousand_separator.value, ",")
+    pending = [
+        (kind, value)
+        for kind, value in pools.items()
+        if _hud_applied.get(kind) != (value, sep)
+    ]
+    if not pending:
+        return
     movie = _hud_movie()
     if movie is None:
         return
-    for kind in _HUD_POOL_FIELDS:
+    for kind, value in pending:
         field = _hud_field(movie, kind)
         if field is None:
             continue
-        formatted = _format_hud_pool_text(field.GetText())
-        if formatted is None:
-            continue
-        field.SetText(formatted)
+        field.SetText(_add_thousands_separator(str(value), sep))
+        _hud_applied[kind] = (value, sep)
 
 
 def _restore_hud_pool_text() -> None:
     """Put the raw integers back when the mod is turned off."""
-    global _hud_field_movie_id
+    _hud_applied.clear()
     try:
         movie = _hud_movie()
         if movie is None:
@@ -440,8 +470,6 @@ def _restore_hud_pool_text() -> None:
                 field.SetText(digits)
     except Exception:  # noqa: BLE001
         pass
-    _hud_field_cache.clear()
-    _hud_field_movie_id = None
 
 
 def _add_thousands_separator(int_str: str, sep: str) -> str:
@@ -844,6 +872,24 @@ def _reformat_equipped_card(movie: UObject | None) -> None:
         logging.dev_warning(f"{_LOG} _reformat_equipped_card error: {exc!r}")
 
 
+def _schedule_equipped_reformat() -> None:
+    """Ask the next safe HUD pass to group the equipped-card numbers once."""
+    global _equip_pending
+    _equip_pending = True
+
+
+def _run_scheduled_equipped_reformat() -> None:
+    global _equip_pending, _equip_not_before
+    if not _equip_pending:
+        return
+    now = time.perf_counter()
+    if now < _equip_not_before:
+        return
+    _equip_pending = False
+    _equip_not_before = now + _EQUIP_GAP
+    _reformat_equipped_card(_hud_movie())
+
+
 @hook("WillowGame.WillowHUDGFxMovie:extEquippedCardOpened", Type.POST)
 def _on_ext_equipped_card_opened(
     obj: UObject,
@@ -852,7 +898,7 @@ def _on_ext_equipped_card_opened(
     func: BoundFunction,
 ) -> None:
     """Reformat the bottom-right weapon popup when it opens (weapon switch / compare)."""
-    _reformat_equipped_card(obj)
+    _schedule_equipped_reformat()
 
 
 @hook("WillowGame.WillowHUD:SetCanPickupItem", Type.POST)
@@ -863,8 +909,7 @@ def _on_set_can_pickup_item(
     func: BoundFunction,
 ) -> None:
     """Reformat the bottom-right weapon popup when looking at ground loot."""
-    hud_movie = getattr(obj, "HUDMovie", None)
-    _reformat_equipped_card(hud_movie)
+    _schedule_equipped_reformat()
 
 
 @hook("WillowGame.WillowHUDGFxMovie:SetEquippedCardUIStats", Type.PRE)
@@ -1503,15 +1548,25 @@ def _on_post_render_hud_numbers(
     ret: Any,
     func: BoundFunction,
 ) -> None:
-    """Group health and shield when the on-screen text has no separator yet."""
-    global _hud_error_logged
+    """Group health, shield, and the equipped card outside menu and weapon rebuilds."""
+    global _hud_error_logged, _pause_cooldown, _equip_pending
     _drain_update_ui()
     try:
+        if _game_is_paused(obj):
+            _pause_cooldown = 4
+            return
+        if _pause_cooldown:
+            _pause_cooldown -= 1
+            if _pause_cooldown == 0:
+                _hud_applied.clear()
+                _equip_pending = True
+            return
         _refresh_idle_hud_pools()
+        _run_scheduled_equipped_reformat()
     except Exception as exc:  # noqa: BLE001
         if not _hud_error_logged:
             _hud_error_logged = True
-            logging.dev_warning(f"{_LOG} HUD health/shield format error: {exc!r}")
+            logging.dev_warning(f"{_LOG} HUD number format error: {exc!r}")
 
 
 def _on_enable() -> None:
