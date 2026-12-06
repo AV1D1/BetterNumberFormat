@@ -47,7 +47,7 @@ assert __import__("mods_base").__version_info__ >= (1, 12), "Please update the S
 assert __import__("unrealsdk").__version_info__ >= (3, 2, 0), "Please update the SDK"
 
 _LOG = "[Better Number Format]"
-_MOD_VERSION = "1.3.3"
+_MOD_VERSION = "1.3.2"
 logging.info(f"{_LOG} Loading module (v{_MOD_VERSION}, Willow2 / mods_base)")
 
 # ═══════════════════════════════════════════════════════════════════════════

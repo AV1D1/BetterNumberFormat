@@ -1,6 +1,6 @@
 [project]
 name = "Better Number Format"
-version = "1.3.3"
+version = "1.3.2"
 authors = [{ name = "AV1D1" }]
 description = """\
 Better Number Format. \
