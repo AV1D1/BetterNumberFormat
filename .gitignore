@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+*.bak
+*.log
+.BetterNumberFormat/
+tasks.md
